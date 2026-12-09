@@ -1,0 +1,14 @@
+[Unit]
+Description=Chassis fan speed from drive temperature
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ironcow-fan
+# Back to 70% if the service stops or crashes.
+ExecStopPost=/bin/sh -c 'for f in /sys/devices/platform/pwm-fan/hwmon/hwmon*/pwm1; do echo 178 > "$f"; done'
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

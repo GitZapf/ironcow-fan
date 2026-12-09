@@ -1,0 +1,11 @@
+# /etc/default/ironcow-fan
+# Overrides for /usr/local/sbin/ironcow-fan. Restart after editing:
+#   systemctl restart ironcow-fan
+
+MIN_PWM=90
+FALLBACK_PWM=178
+T_LOW=35
+T_HIGH=45
+CPU_HOT=75
+INTERVAL=60
+STEP_DOWN=15

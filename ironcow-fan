@@ -1,0 +1,115 @@
+#!/bin/bash
+# ironcow-fan: set the Iron Cow Zero1 chassis fan from hard-drive temperature.
+#
+# The fan cools the drive bays, so drive temperature sets the speed.
+# Sleeping drives are skipped (smartctl -n standby), so polling does not wake them.
+# CPU temperature only sets a floor.
+#
+# Settings: /etc/default/ironcow-fan (optional, overrides the values below).
+# Test: ironcow-fan --once   (prints readings and the PWM it would set, changes nothing)
+
+set -u
+
+MIN_PWM=90          # fan speed with cool or sleeping drives (0-255)
+MAX_PWM=255
+FALLBACK_PWM=178    # 70%, the boot default. Used when no drive can be read
+T_LOW=35            # drive °C at or below which the fan runs at MIN_PWM
+T_HIGH=45           # drive °C at or above which the fan runs at MAX_PWM
+CPU_HOT=75          # CPU °C at or above which the fan runs at least FALLBACK_PWM
+INTERVAL=60         # seconds between readings
+STEP_DOWN=15        # max PWM decrease per interval; increases apply at once
+
+CONF=/etc/default/ironcow-fan
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+find_pwm() {
+    local p h
+    for p in /sys/devices/platform/pwm-fan/hwmon/hwmon*/pwm1; do
+        [ -w "$p" ] && { echo "$p"; return 0; }
+    done
+    for h in /sys/class/hwmon/hwmon*; do
+        if [ "$(cat "$h/name" 2>/dev/null)" = "pwmfan" ] && [ -w "$h/pwm1" ]; then
+            echo "$h/pwm1"; return 0
+        fi
+    done
+    return 1
+}
+
+# Prints "<max °C> <drives read> <drives asleep>". Max is -1 when nothing was read.
+read_drives() {
+    local max=-1 n_read=0 n_sleep=0 d out t
+    for d in /dev/sd[a-z]; do
+        [ -b "$d" ] || continue
+        out=$(smartctl -n standby -A "$d" 2>/dev/null)
+        if grep -qi 'standby\|sleep' <<<"$out" && ! grep -q '^ID#' <<<"$out"; then
+            n_sleep=$((n_sleep + 1)); continue
+        fi
+        # Attribute 194 (Temperature_Celsius), else 190 (Airflow_Temperature_Cel). Raw value is field 10.
+        t=$(awk '$1=="194" {print $10; f=1; exit} $1=="190" && !g {g=$10} END {if (!f && g!="") print g}' <<<"$out")
+        if [[ "$t" =~ ^[0-9]+$ ]]; then
+            n_read=$((n_read + 1))
+            (( t > max )) && max=$t
+        fi
+    done
+    echo "$max $n_read $n_sleep"
+}
+
+read_cpu() {
+    local t
+    t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null) || { echo -1; return; }
+    echo $((t / 1000))
+}
+
+target_pwm() {
+    local max=$1 n_read=$2 n_sleep=$3 cpu=$4 pwm
+    if (( n_read == 0 )); then
+        if (( n_sleep > 0 )); then pwm=$MIN_PWM; else pwm=$FALLBACK_PWM; fi
+    elif (( max <= T_LOW )); then
+        pwm=$MIN_PWM
+    elif (( max >= T_HIGH )); then
+        pwm=$MAX_PWM
+    else
+        pwm=$(( MIN_PWM + (max - T_LOW) * (MAX_PWM - MIN_PWM) / (T_HIGH - T_LOW) ))
+    fi
+    if (( cpu >= CPU_HOT && pwm < FALLBACK_PWM )); then pwm=$FALLBACK_PWM; fi
+    echo "$pwm"
+}
+
+command -v smartctl >/dev/null || { echo "smartctl not found. Install smartmontools." >&2; exit 1; }
+PWM_FILE=$(find_pwm) || { echo "Fan PWM file not found." >&2; exit 1; }
+
+if [ "${1:-}" = "--once" ]; then
+    read -r max n_read n_sleep < <(read_drives)
+    cpu=$(read_cpu)
+    echo "fan file:     $PWM_FILE (now $(cat "$PWM_FILE"))"
+    echo "drives read:  $n_read, asleep: $n_sleep, hottest: ${max} °C"
+    echo "cpu:          ${cpu} °C"
+    echo "target pwm:   $(target_pwm "$max" "$n_read" "$n_sleep" "$cpu")"
+    exit 0
+fi
+
+current=$(cat "$PWM_FILE" 2>/dev/null || echo "$FALLBACK_PWM")
+echo "Started. Fan file $PWM_FILE, PWM $current."
+
+while true; do
+    read -r max n_read n_sleep < <(read_drives)
+    cpu=$(read_cpu)
+    want=$(target_pwm "$max" "$n_read" "$n_sleep" "$cpu")
+
+    if (( want < current - STEP_DOWN )); then
+        new=$((current - STEP_DOWN))
+    else
+        new=$want
+    fi
+
+    if (( new != current )); then
+        if echo "$new" > "$PWM_FILE"; then
+            echo "PWM $current -> $new (drives: hottest ${max} °C, read $n_read, asleep $n_sleep; cpu ${cpu} °C)"
+            current=$new
+        else
+            echo "Write to $PWM_FILE failed." >&2
+        fi
+    fi
+    sleep "$INTERVAL"
+done
