@@ -12,9 +12,12 @@ The board boots with the fan at a fixed 70% (PWM 178). The fan cools the drive b
 | 35–45 °C | linear 90 → 255 |
 | ≥ 45 °C | 255 (100%) |
 | No drive readable | 178 (70%) |
+| A drive stops answering | at least 178 |
 | CPU ≥ 75 °C | at least 178 |
 
 - Reads SMART attribute 194 (Temperature_Celsius), else 190, with `smartctl -n standby`. Sleeping drives are skipped, not woken.
+- A drive counts as not answering if it takes longer than 20 s, or gave a temperature earlier and now does not. Devices that never give one (USB sticks) are ignored.
+- Reads the fan's current PWM on each check and corrects it if something else changed it.
 - Checks every 60 s. Increases apply at once; decreases are limited to 15 per check.
 - Logs each change to the journal.
 - On stop, sets the fan back to 178.
@@ -48,12 +51,13 @@ systemctl enable --now ironcow-fan
 |---|---|---|
 | `MIN_PWM` | 90 | Fan speed with cool or sleeping drives (0–255) |
 | `MAX_PWM` | 255 | |
-| `FALLBACK_PWM` | 178 | Used when no drive can be read |
+| `FALLBACK_PWM` | 178 | Used when no drive can be read; minimum when a drive stops answering |
 | `T_LOW` | 35 | Drive °C at or below which the fan runs at `MIN_PWM` |
 | `T_HIGH` | 45 | Drive °C at or above which the fan runs at `MAX_PWM` |
 | `CPU_HOT` | 75 | CPU °C at or above which the fan runs at least `FALLBACK_PWM` |
 | `INTERVAL` | 60 | Seconds between checks |
 | `STEP_DOWN` | 15 | Max PWM decrease per check |
+| `SMART_TIMEOUT` | 20 | Seconds to wait for one drive to answer |
 
 If the fan stops at `MIN_PWM`, raise it. If drives never spin down, raise `INTERVAL`.
 

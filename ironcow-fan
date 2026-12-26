@@ -18,6 +18,16 @@ T_HIGH=45           # drive °C at or above which the fan runs at MAX_PWM
 CPU_HOT=75          # CPU °C at or above which the fan runs at least FALLBACK_PWM
 INTERVAL=60         # seconds between readings
 STEP_DOWN=15        # max PWM decrease per interval; increases apply at once
+SMART_TIMEOUT=20    # seconds to wait for one drive to answer
+
+usage="Usage: ironcow-fan [--once]
+  (no option)  control the fan until stopped (run by ironcow-fan.service)
+  --once       print readings and the PWM it would set, change nothing"
+case "$#:${1:-}" in
+    0:|1:--once) ;;
+    1:-h|1:--help) echo "$usage"; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
 
 CONF=/etc/default/ironcow-fan
 # shellcheck source=/dev/null
@@ -36,12 +46,39 @@ find_pwm() {
     return 1
 }
 
-# Prints "<max °C> <drives read> <drives asleep>". Max is -1 when nothing was read.
+declare -A answered=()   # drives that have given a temperature since start
+declare -A pending=()    # PID of a smartctl that outlived its time limit, by drive
+
+# Sets max (hottest °C, -1 when nothing was read), n_read, n_sleep and n_fail.
+# n_fail counts drives that timed out, or gave a temperature earlier and now do not.
+# A device that never had a temperature (USB stick without SMART) is not counted.
+# Must run in the main shell: answered and pending carry over between checks.
 read_drives() {
-    local max=-1 n_read=0 n_sleep=0 d out t
+    local d out t rc pid
+    max=-1 n_read=0 n_sleep=0 n_fail=0
     for d in /dev/sd[a-z]; do
         [ -b "$d" ] || continue
-        out=$(smartctl -n standby -A "$d" 2>/dev/null)
+        # Still stuck from an earlier check: do not start another one.
+        if [ -n "${pending[$d]:-}" ] && kill -0 "${pending[$d]}" 2>/dev/null; then
+            n_fail=$((n_fail + 1)); continue
+        fi
+        unset "pending[$d]"
+
+        # timeout kills a slow smartctl. A process stuck in the kernel cannot be killed,
+        # so read has its own limit and leaves that process behind.
+        out=''
+        IFS= read -r -d '' -t $((SMART_TIMEOUT + 5)) out \
+            < <(exec timeout -k 2 "$SMART_TIMEOUT" smartctl -n standby -A "$d" 2>/dev/null)
+        rc=$? pid=$!
+        if (( rc > 128 )); then
+            pending[$d]=$pid
+            n_fail=$((n_fail + 1)); continue
+        fi
+        wait "$pid" 2>/dev/null; rc=$?
+        if (( rc == 124 || rc == 137 )); then
+            n_fail=$((n_fail + 1)); continue
+        fi
+
         if grep -qi 'standby\|sleep' <<<"$out" && ! grep -q '^ID#' <<<"$out"; then
             n_sleep=$((n_sleep + 1)); continue
         fi
@@ -49,10 +86,12 @@ read_drives() {
         t=$(awk '$1=="194" {print $10; f=1; exit} $1=="190" && !g {g=$10} END {if (!f && g!="") print g}' <<<"$out")
         if [[ "$t" =~ ^[0-9]+$ ]]; then
             n_read=$((n_read + 1))
+            answered[$d]=1
             (( t > max )) && max=$t
+        elif [ -n "${answered[$d]:-}" ]; then
+            n_fail=$((n_fail + 1))
         fi
     done
-    echo "$max $n_read $n_sleep"
 }
 
 read_cpu() {
@@ -62,7 +101,7 @@ read_cpu() {
 }
 
 target_pwm() {
-    local max=$1 n_read=$2 n_sleep=$3 cpu=$4 pwm
+    local max=$1 n_read=$2 n_sleep=$3 n_fail=$4 cpu=$5 pwm
     if (( n_read == 0 )); then
         if (( n_sleep > 0 )); then pwm=$MIN_PWM; else pwm=$FALLBACK_PWM; fi
     elif (( max <= T_LOW )); then
@@ -72,7 +111,7 @@ target_pwm() {
     else
         pwm=$(( MIN_PWM + (max - T_LOW) * (MAX_PWM - MIN_PWM) / (T_HIGH - T_LOW) ))
     fi
-    if (( cpu >= CPU_HOT && pwm < FALLBACK_PWM )); then pwm=$FALLBACK_PWM; fi
+    if (( (n_fail > 0 || cpu >= CPU_HOT) && pwm < FALLBACK_PWM )); then pwm=$FALLBACK_PWM; fi
     echo "$pwm"
 }
 
@@ -80,33 +119,39 @@ command -v smartctl >/dev/null || { echo "smartctl not found. Install smartmonto
 PWM_FILE=$(find_pwm) || { echo "Fan PWM file not found." >&2; exit 1; }
 
 if [ "${1:-}" = "--once" ]; then
-    read -r max n_read n_sleep < <(read_drives)
+    read_drives
     cpu=$(read_cpu)
     echo "fan file:     $PWM_FILE (now $(cat "$PWM_FILE"))"
-    echo "drives read:  $n_read, asleep: $n_sleep, hottest: ${max} °C"
+    echo "drives read:  $n_read, asleep: $n_sleep, not answering: $n_fail, hottest: ${max} °C"
     echo "cpu:          ${cpu} °C"
-    echo "target pwm:   $(target_pwm "$max" "$n_read" "$n_sleep" "$cpu")"
+    echo "target pwm:   $(target_pwm "$max" "$n_read" "$n_sleep" "$n_fail" "$cpu")"
     exit 0
 fi
 
-current=$(cat "$PWM_FILE" 2>/dev/null || echo "$FALLBACK_PWM")
-echo "Started. Fan file $PWM_FILE, PWM $current."
+echo "Started. Fan file $PWM_FILE, PWM $(cat "$PWM_FILE")."
 
 while true; do
-    read -r max n_read n_sleep < <(read_drives)
+    read_drives
     cpu=$(read_cpu)
-    want=$(target_pwm "$max" "$n_read" "$n_sleep" "$cpu")
+    want=$(target_pwm "$max" "$n_read" "$n_sleep" "$n_fail" "$cpu")
 
-    if (( want < current - STEP_DOWN )); then
+    # The hwmon number can change while running (driver reload), so look the file up again when it is gone.
+    if [ ! -w "$PWM_FILE" ] && found=$(find_pwm); then
+        echo "Fan file is now $found."
+        PWM_FILE=$found
+    fi
+
+    # Read the real value each time, so a change made by something else is corrected.
+    current=$(cat "$PWM_FILE" 2>/dev/null)
+    if [[ "$current" =~ ^[0-9]+$ ]] && (( want < current - STEP_DOWN )); then
         new=$((current - STEP_DOWN))
     else
         new=$want
     fi
 
-    if (( new != current )); then
-        if echo "$new" > "$PWM_FILE"; then
-            echo "PWM $current -> $new (drives: hottest ${max} °C, read $n_read, asleep $n_sleep; cpu ${cpu} °C)"
-            current=$new
+    if [ "$new" != "$current" ]; then
+        if { echo "$new" > "$PWM_FILE"; } 2>/dev/null; then
+            echo "PWM ${current:-unknown} -> $new (drives: hottest ${max} °C, read $n_read, asleep $n_sleep, not answering $n_fail; cpu ${cpu} °C)"
         else
             echo "Write to $PWM_FILE failed." >&2
         fi
